@@ -5,6 +5,7 @@ Input:
     data/processed/edge_features.parquet
     data/processed/rule_flags.parquet
     data/processed/motif_features.parquet    (only with --motifs)
+    data/processed/behaviour_features.parquet (only with --behaviour)
 
 Output (suffix is empty for the default baseline run, so the baseline is never overwritten):
     artifacts/baseline_xgb{suffix}.json
@@ -17,6 +18,7 @@ Run:
     python src/models/tabular/train_baseline.py                    # baseline
     python src/models/tabular/train_baseline.py --motifs           # + pass-through features
     python src/models/tabular/train_baseline.py --motifs --seed 1
+    python src/models/tabular/train_baseline.py --behaviour        # + sender behaviour shares
 """
 from __future__ import annotations
 
@@ -48,6 +50,11 @@ FEATURE_COLS = [
 # Cycle columns are deliberately left out: they showed no laundering signal on train.
 MOTIF_COLS = ["passthrough_ratio", "hours_since_inflow"]
 
+BEHAVIOUR_COLS = [
+    "payment_type_share", "cross_border_share", "same_currency_share",
+    "hour_share", "sender_history_n",
+]
+
 
 def precision_at_k(y_true: np.ndarray, scores: np.ndarray, k: int) -> float:
     if k <= 0 or k > len(scores):
@@ -59,12 +66,15 @@ def precision_at_k(y_true: np.ndarray, scores: np.ndarray, k: int) -> float:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--motifs", action="store_true", help="add pass-through features")
+    parser.add_argument("--behaviour", action="store_true", help="add sender behaviour features")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--test", action="store_true", help="also report the test split")
     args = parser.parse_args()
 
-    suffix = ("_motif" if args.motifs else "") + (f"_seed{args.seed}" if args.seed else "")
-    feature_cols = FEATURE_COLS + (MOTIF_COLS if args.motifs else [])
+    suffix = (("_motif" if args.motifs else "") + ("_behaviour" if args.behaviour else "")
+              + (f"_seed{args.seed}" if args.seed else ""))
+    feature_cols = (FEATURE_COLS + (MOTIF_COLS if args.motifs else [])
+                    + (BEHAVIOUR_COLS if args.behaviour else []))
 
     feats = pd.read_parquet(PROC / "edge_features.parquet")
     rules = pd.read_parquet(PROC / "rule_flags.parquet")[["edge_id", *RULE_COLS]]
@@ -72,6 +82,9 @@ def main() -> None:
     if args.motifs:
         motifs = pd.read_parquet(PROC / "motif_features.parquet")[["edge_id", *MOTIF_COLS]]
         df = df.merge(motifs, on="edge_id", how="left", validate="one_to_one")
+    if args.behaviour:
+        behaviour = pd.read_parquet(PROC / "behaviour_features.parquet")[["edge_id", *BEHAVIOUR_COLS]]
+        df = df.merge(behaviour, on="edge_id", how="left", validate="one_to_one")
 
     for c in ["same_currency", "cross_border"]:
         df[c] = df[c].astype(int)
@@ -106,7 +119,7 @@ def main() -> None:
         n_jobs=-1,
     )
 
-    print(f"Training XGBoost ({len(feature_cols)} features, motifs={args.motifs}, seed={args.seed})...")
+    print(f"Training XGBoost ({len(feature_cols)} features, motifs={args.motifs}, behaviour={args.behaviour}, seed={args.seed})...")
     model.fit(
         X[train_mask], y[train_mask],
         eval_set=[(X[val_mask], y[val_mask])],
