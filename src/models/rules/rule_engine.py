@@ -20,7 +20,7 @@ import pandas as pd
 PROC = Path("data/processed")
 
 # ---- Configurable thresholds ----
-STRUCTURING_THRESHOLD = 10_000       # reporting threshold each txn stays under
+STRUCTURING_THRESHOLD = 10_000       # reporting threshold the current txn stays under
 STRUCTURING_MIN_COUNT_7D = 3         # at least this many txns in 7 days
 STRUCTURING_MIN_SUM_7D = 10_000      # but cumulative sum crosses the threshold
 
@@ -117,8 +117,11 @@ def build_reasons(
     struct_count = _side(df, "txn_count_7d", src_struct, dst_struct)
     struct_sum = _side(df, "amount_sum_7d", src_struct, dst_struct)
     for i in np.flatnonzero(src_struct | dst_struct):
+        # The 7d count and sum cover ALL earlier txns, not only cash or sub-threshold ones.
+        side = "sender" if src_struct[i] else "receiver"
         parts[i].append(
-            f"Structuring: {int(struct_count[i])} sub-threshold cash txns "
+            f"Structuring: current cash txn is under {STRUCTURING_THRESHOLD}; "
+            f"the {side} had {int(struct_count[i])} earlier txns (all types) "
             f"in 7d totalling {struct_sum[i]:.0f}"
         )
 
@@ -141,6 +144,15 @@ def build_reasons(
         parts[i].append(f"Cross-border fan pattern: {int(fan_count[i])} new counterparties in 30d")
 
     return np.array([" | ".join(p) if p else "No rule triggered" for p in parts], dtype=object)
+
+
+def evaluate(alert: pd.Series, y: pd.Series) -> str:
+    """Alert rate, precision and recall for one alert definition, on one set of rows."""
+    positive = y == 1
+    tp = int((alert & positive).sum())
+    precision = tp / alert.sum() if alert.sum() else 0.0
+    recall = tp / positive.sum() if positive.sum() else 0.0
+    return f"alert rate={alert.mean():.4f}  precision={precision:.4f}  recall={recall:.4f}"
 
 
 def main() -> None:
@@ -185,22 +197,23 @@ def main() -> None:
     print("(r_high_velocity is computed and reported below for reference, but excluded from "
           "rule_score/rule_alert -- it showed negative lift on the test split)")
     print(f"Total transactions: {len(out):,}")
-    print(f"Alerts raised: {out['rule_alert'].sum():,} ({100 * out['rule_alert'].mean():.2f}%)")
+    print(f"Alerts raised (ALL splits): {out['rule_alert'].sum():,} "
+          f"({100 * out['rule_alert'].mean():.2f}%)")
 
-    print("\n--- Per-rule hit rate ---")
+    print("\n--- Per-rule hit rate (ALL splits) ---")
     for c in rule_cols:
         print(f"  {c}: {out[c].sum():,} ({100 * out[c].mean():.3f}%)")
 
-    print("\n--- Evaluation on TEST split only (held-out, honest) ---")
+    print("\n--- Evaluation on TEST split only (velocity rule was tuned on this split) ---")
     test = out[out["split"] == "test"]
     tp = int(((test["rule_alert"]) & (test["y"] == 1)).sum())
     fp = int(((test["rule_alert"]) & (test["y"] == 0)).sum())
     fn = int(((~test["rule_alert"]) & (test["y"] == 1)).sum())
-    precision = tp / (tp + fp) if (tp + fp) else 0.0
-    recall = tp / (tp + fn) if (tp + fn) else 0.0
-    print(f"  Test transactions: {len(test):,} | actual positives: {int(test['y'].sum()):,}")
+    print(f"  Test transactions: {len(test):,} | actual positives: {int(test['y'].sum()):,} "
+          f"| base rate={test['y'].mean():.5f}")
     print(f"  TP={tp} FP={fp} FN={fn}")
-    print(f"  Precision={precision:.3f}  Recall={recall:.3f}")
+    print(f"  Without velocity: {evaluate(test['rule_alert'], test['y'])}")
+    print(f"  With velocity:    {evaluate(test[rule_cols].any(axis=1), test['y'])}")
 
     print("\n--- Per-rule precision on TEST split (which rules actually work) ---")
     base_rate = test["y"].mean()

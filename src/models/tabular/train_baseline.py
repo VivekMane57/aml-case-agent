@@ -4,19 +4,23 @@ Layer 2 baseline: XGBoost tabular classifier on engineered features + rule-engin
 Input:
     data/processed/edge_features.parquet
     data/processed/rule_flags.parquet
+    data/processed/motif_features.parquet    (only with --motifs)
 
-Output:
-    artifacts/baseline_xgb.json              -> trained model
-    data/processed/baseline_scores.parquet   -> edge_id, y, split, score (predicted probability)
+Output (suffix is empty for the default baseline run, so the baseline is never overwritten):
+    artifacts/baseline_xgb{suffix}.json
+    data/processed/baseline_scores{suffix}.parquet -> edge_id, y, split, score
 
 Uses the same chronological train/val/test split as everything upstream: trains on train,
-picks nothing on test (only reports it), uses val for early stopping.
+uses val for early stopping and for comparing variants. Test is printed only with --test.
 
 Run:
-    python src/models/tabular/train_baseline.py
+    python src/models/tabular/train_baseline.py                    # baseline
+    python src/models/tabular/train_baseline.py --motifs           # + pass-through features
+    python src/models/tabular/train_baseline.py --motifs --seed 1
 """
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -41,6 +45,9 @@ FEATURE_COLS = [
     "dst_seconds_since_prev_txn", "dst_new_counterparties_30d", "dst_amount_zscore",
 ] + RULE_COLS
 
+# Cycle columns are deliberately left out: they showed no laundering signal on train.
+MOTIF_COLS = ["passthrough_ratio", "hours_since_inflow"]
+
 
 def precision_at_k(y_true: np.ndarray, scores: np.ndarray, k: int) -> float:
     if k <= 0 or k > len(scores):
@@ -50,9 +57,21 @@ def precision_at_k(y_true: np.ndarray, scores: np.ndarray, k: int) -> float:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--motifs", action="store_true", help="add pass-through features")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--test", action="store_true", help="also report the test split")
+    args = parser.parse_args()
+
+    suffix = ("_motif" if args.motifs else "") + (f"_seed{args.seed}" if args.seed else "")
+    feature_cols = FEATURE_COLS + (MOTIF_COLS if args.motifs else [])
+
     feats = pd.read_parquet(PROC / "edge_features.parquet")
     rules = pd.read_parquet(PROC / "rule_flags.parquet")[["edge_id", *RULE_COLS]]
     df = feats.merge(rules, on="edge_id", how="left")
+    if args.motifs:
+        motifs = pd.read_parquet(PROC / "motif_features.parquet")[["edge_id", *MOTIF_COLS]]
+        df = df.merge(motifs, on="edge_id", how="left", validate="one_to_one")
 
     for c in ["same_currency", "cross_border"]:
         df[c] = df[c].astype(int)
@@ -61,7 +80,7 @@ def main() -> None:
         if c != "rule_score":
             df[c] = df[c].astype(int)
 
-    X = df[FEATURE_COLS]
+    X = df[feature_cols]
     y = df["y"].to_numpy()
     split = df["split"].to_numpy()
 
@@ -83,10 +102,11 @@ def main() -> None:
         eval_metric="aucpr",
         tree_method="hist",
         early_stopping_rounds=30,
+        random_state=args.seed,
         n_jobs=-1,
     )
 
-    print("Training XGBoost baseline...")
+    print(f"Training XGBoost ({len(feature_cols)} features, motifs={args.motifs}, seed={args.seed})...")
     model.fit(
         X[train_mask], y[train_mask],
         eval_set=[(X[val_mask], y[val_mask])],
@@ -95,15 +115,18 @@ def main() -> None:
     print(f"Best iteration: {model.best_iteration}")
 
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    model.save_model(ARTIFACTS / "baseline_xgb.json")
+    model_path = ARTIFACTS / f"baseline_xgb{suffix}.json"
+    scores_path = PROC / f"baseline_scores{suffix}.parquet"
+    model.save_model(model_path)
 
     scores = model.predict_proba(X)[:, 1]
     out = df[["edge_id", "y", "split"]].copy()
     out["score"] = scores
-    out.to_parquet(PROC / "baseline_scores.parquet", index=False)
+    out.to_parquet(scores_path, index=False)
 
-    print("\n===== BASELINE MODEL EVALUATION =====")
-    for name, mask in [("val", val_mask), ("test", test_mask)]:
+    print("\n===== MODEL EVALUATION =====")
+    reports = [("val", val_mask)] + ([("test", test_mask)] if args.test else [])
+    for name, mask in reports:
         yt, st = y[mask], scores[mask]
         auc = roc_auc_score(yt, st)
         ap = average_precision_score(yt, st)
@@ -117,11 +140,11 @@ def main() -> None:
                 print(f"  Precision@{k}: {p:.4f}  (lift={p / base_rate:.1f}x base rate)")
 
     print("\n--- Feature importance (top 15, gain-based) ---")
-    importance = pd.Series(model.feature_importances_, index=FEATURE_COLS).sort_values(ascending=False)
+    importance = pd.Series(model.feature_importances_, index=feature_cols).sort_values(ascending=False)
     print(importance.head(15).to_string())
 
-    print(f"\nSaved model: {ARTIFACTS / 'baseline_xgb.json'}")
-    print(f"Saved scores: {PROC / 'baseline_scores.parquet'}")
+    print(f"\nSaved model: {model_path}")
+    print(f"Saved scores: {scores_path}")
 
 
 if __name__ == "__main__":
