@@ -1,0 +1,14 @@
+{
+ "totalCases": 657,
+ "escalated": 377,
+ "verified": 357,
+ "failedFaithfulness": 18,
+ "failedCitation": 2,
+ "noNarrative": 280,
+ "meanFaithfulnessVerified": 0.959,
+ "decisionsSeen": [
+  "ESCALATE",
+  "REQUEST_MORE_EVIDENCE"
+ ],
+ "casesClosedByAgent": 0
+}
