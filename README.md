@@ -101,7 +101,20 @@ The velocity rule was redesigned three times and stayed below 1x lift. Likely ca
 
 357 of 377 narratives (94.7%) passed both gates; mean faithfulness among verified narratives is 0.959. The 20 that failed after two attempts are flagged in the UI as unverified instead of being shipped silently. No case is ever closed by the agent.
 
-## Experiments tried (not adopted)
+## Experiments tried
+
+**Improves XGBoost, not yet part of the final score**
+
+- **Sender behaviour features** (`--behaviour`): share of the sender's strictly earlier transactions with the same payment type, cross-border flag, currency-match flag and hour, plus history length. The idea is adapted from the per-entity baseline in Kaur et al. (ICSCA 2026), Sec. 5.1. Mean of 3 seeds:
+
+  | XGBoost | Val PR-AUC | Test PR-AUC | Test Precision@1000 |
+  |---|---|---|---|
+  | Baseline | 0.874 | 0.888 | 0.989 |
+  | + behaviour features | 0.921 | 0.923 | 0.999 |
+
+  With these features the GNN blend no longer helps on validation (seed 0: 0.921 for XGBoost alone, 0.912 blended with `idrop40`). On test, XGBoost alone with them (0.921, seed 0) is about level with the current final score (0.924), so the final score, cases and narratives are unchanged. The test split had been looked at several times before this run, and the data is synthetic.
+
+**Not adopted**
 
 - **Time-ordered cycle features** (up to 4 hops; 7, 30 and 90 day windows, 20 stored incoming edges per account): only two-account loops were found on the training split, with zero laundering cases.
 - **Pass-through features** (`passthrough_ratio`, `hours_since_inflow`): validation PR-AUC rose from 0.874 to 0.881 (mean of 3 seeds), but test PR-AUC was unchanged (0.8875 vs 0.8879). Not adopted.
@@ -136,7 +149,7 @@ This is a prototype on synthetic data. Moving toward real use would need:
 
 ## Tests
 
-`tests/` covers the citation check and the experimental motif features. The rule engine does not have tests yet. Run with:
+`tests/` covers the citation check, the behaviour features and the experimental motif features. The rule engine does not have tests yet. Run with:
 
 ```powershell
 python -m pytest -q tests
@@ -165,6 +178,13 @@ python src/api/export_frontend_data.py          # writes frontend/public/data/*.
 ```
 
 Two files are named `build_graph.py` (`src/graph/` and `src/models/gnn/`); always run them by full path.
+
+Optional behaviour-feature experiment (run after the steps above):
+
+```powershell
+python src/features/behaviour_features.py
+python src/models/tabular/train_baseline.py --behaviour --test
+```
 
 Frontend:
 
