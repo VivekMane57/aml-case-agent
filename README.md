@@ -13,7 +13,7 @@
 
 An end-to-end anti-money-laundering prototype: detect suspicious transactions three different ways, group them into investigation cases, let an LLM agent draft a **verified, cited** case summary, and hand the decision to a human analyst.
 
-> **Demo video (2 min):** [Watch on YouTube](https://youtu.be/rLygvxY0cDY) &nbsp;|&nbsp; 
+> **Demo video (2 min):** [Watch on YouTube](https://youtu.be/rLygvxY0cDY)
 
 ![Alerts](docs/screenshots/alerts.png)
 ![Case](docs/screenshots/case.png)
@@ -28,7 +28,8 @@ An end-to-end anti-money-laundering prototype: detect suspicious transactions th
 5. **The alert score is a within-batch percentile rank, not a calibrated probability.**
 6. **The agent never decides.** It drafts summaries only. Escalating, filing or closing a case is the analyst's action.
 7. Not built yet: typology retrieval (Qdrant), a FastAPI backend, and persistent analyst decisions (they are stored in the browser only).
-8. **NEW - The faithfulness gate can miss small numeric mistakes.** In case AL-0025 the agent wrote "within a 30-day timeframe" although the case window is 38 days (the "30d" is the fan-pattern rule's lookback, not the case duration). It still scored 0.89 faithfulness, above the 0.85 threshold, so it counted as verified. An LLM judge is not a substitute for exact checks on dates and amounts, which is why the analyst reviews every summary.
+8. **The faithfulness gate can miss small numeric mistakes.** In case AL-0025 the agent wrote "within a 30-day timeframe" although the case window is 38 days (the "30d" is the fan-pattern rule's lookback, not the case duration). It still scored 0.89 faithfulness, above the 0.85 threshold, so it counted as verified. An LLM judge is not a substitute for exact checks on dates and amounts, which is why the analyst reviews every summary.
+9. **Stored narratives predate a wording fix.** The structuring rule reason used to describe the 7-day count and sum as sub-threshold cash transactions; they cover all transaction types. The code is fixed, but cases and narratives have not been regenerated.
 
 ## What it does
 
@@ -40,13 +41,13 @@ transactions -> features -> rules + XGBoost + GNN -> final score -> cases -> Lan
 |---|---|
 | Data | SAML-D (Kaggle), account-based sample: all 7,902 laundering accounts + 20,000 random accounts, keeping every transaction touching them. 1,869,565 transactions, 175,888 accounts. |
 | Split | Chronological 70/15/15 (not random). All 17 suspicious typologies appear in every split. |
-| Features | Per sender and receiver, using **past data only** (`rolling(closed='left')`): 7d/30d counts and amounts, time since last transaction, new counterparties, amount z-score. Leakage sanity-checked. |
+| Features | Per sender and receiver, using **past data only** (`rolling(closed='left')` for counts and sums): 7d/30d counts and amounts, time since last transaction, new counterparties, amount z-score. For the last three, an earlier row with the same timestamp counts as past. |
 | Rule engine | Structuring, amount anomaly, fan pattern (each with a human-readable reason). Velocity is computed but excluded from the score (see below). |
 | Tabular model | XGBoost on edge features and rule flags. |
 | Graph model | GraphSAGE (PyG) with a per-transaction edge classifier and **temporal neighbour sampling**, so a prediction at time *t* sees only edges up to *t*. |
 | Final score | Fixed in advance, not tuned. If both accounts appeared in training: `0.5 x rank(XGBoost) + 0.5 x rank(GNN idrop40)`. Otherwise `rank(XGBoost)` alone. |
 | Cases | 657 investigation cases built from flagged transactions, with a risk-percentile based ESCALATE / REQUEST_MORE_EVIDENCE decision. |
-| Agent | LangGraph state machine: evidence retrieval, risk scoring, narrative drafting, citation check, faithfulness check, finalize, with up to 2 retries. |
+| Agent | LangGraph state machine: evidence retrieval, risk scoring, narrative drafting, citation check, faithfulness check, finalize, with up to 1 retry. |
 | UI | React + TypeScript + Tailwind: Alerts queue, Case view with the analyst decision panel, Evaluation page. |
 
 ## Design decisions and trade-offs
@@ -57,7 +58,7 @@ transactions -> features -> rules + XGBoost + GNN -> final score -> cases -> Lan
 | Account-based sampling | Random row sampling would shatter the transaction graph. | Inflates the laundering rate and the degree of laundering accounts. |
 | Features from past data only | Prevents using information a live system would not have. | Cold-start accounts get weak features. |
 | Rank-blend final score, fixed in advance | Avoids tuning weights on the test split. | Not a calibrated probability; ranks are per batch. |
-| Velocity rule dropped from the score | Three redesigns all had lift below 1x. | Lower recall (0.41 to 0.29) for far fewer alerts. |
+| Velocity rule dropped from the score | Three redesigns all had lift below 1x. | Slightly lower recall (0.32 to 0.29) for far fewer alerts. |
 | Agent drafts, human decides | A summary can be wrong; a filing decision has consequences. | The analyst still reads every case. |
 | Two deterministic or judged gates before any summary ships | A fluent but unsupported narrative is the main failure mode of LLM agents. | Extra LLM calls and latency; about 5% of narratives fail and are flagged. |
 
@@ -76,7 +77,7 @@ Precision@K (test): XGBoost 1.00 at K=100 and 0.99 at K=1000; first GNN 1.00 and
 
 The blend applies to 53.7% of test transactions (both accounts seen in training); the rest use XGBoost alone.
 
-**ID-embedding ablation.** The first GNN had a learnable embedding per account ID, which can memorise accounts that were bad in training instead of learning structure. Dropping the embeddings (`noid`) gave the best standalone GNN on both validation and test. The final score uses `idrop40`: [FILL: one sentence on why `idrop40` was used in the blend instead of `noid`, and whether it was chosen on validation or test].
+**ID-embedding ablation.** The first GNN had a learnable embedding per account ID, which can memorise accounts that were bad in training instead of learning structure. Dropping the embeddings (`noid`) gave the best standalone GNN on both validation and test. The blend uses `idrop40` because it gave the highest validation PR-AUC when blended with XGBoost (0.915, against 0.838 for `noid`). This comparison was re-run on validation only, after the final score had been built, with one training run per GNN variant.
 
 **Rule engine** (lift over base rate on the test split, base rate 0.61%):
 
@@ -87,18 +88,23 @@ The blend applies to 53.7% of test transactions (both accounts seen in training)
 | Amount anomaly | 2.1x | Yes |
 | Velocity | 0.2x (worse than random) | **No** |
 
-The velocity rule was redesigned three times and stayed below 1x lift. Likely cause: structuring accounts in SAML-D are chronically high-volume rather than spiking. I kept it as a diagnostic and removed it from the score. That cut alerts from 50% to 9.7% of test transactions and raised precision from 0.005 to 0.022, at the cost of recall (0.41 to 0.29).
+The velocity rule was redesigned three times and stayed below 1x lift. Likely cause: structuring accounts in SAML-D are chronically high-volume rather than spiking. I kept it as a diagnostic and removed it from the score. Removing it cut alerts from 35.3% to 8.0% of test transactions and raised precision from 0.0055 to 0.022, while recall fell from 0.32 to 0.29. The structuring rule requires the current transaction to be cash and under 10,000; its 7-day count and sum include all transaction types.
 
 **Agent verification** (657 cases):
 
 | Outcome | Cases |
 |---|---|
-| Escalated with a verified narrative | 357 |
-| Escalated, narrative failed faithfulness check | 18 |
-| Escalated, narrative failed citation check | 2 |
+| Recommended for escalation with a verified narrative | 357 |
+| Recommended for escalation, narrative failed faithfulness check | 18 |
+| Recommended for escalation, narrative failed citation check | 2 |
 | Routed to review, no narrative (risk step asked for more evidence) | 280 |
 
-357 of 377 narratives (94.7%) passed both gates; mean faithfulness among verified narratives is 0.959. The 20 that failed after two retries are flagged in the UI as unverified instead of being shipped silently. No case is ever closed by the agent.
+357 of 377 narratives (94.7%) passed both gates; mean faithfulness among verified narratives is 0.959. The 20 that failed after two attempts are flagged in the UI as unverified instead of being shipped silently. No case is ever closed by the agent.
+
+## Experiments tried (not adopted)
+
+- **Time-ordered cycle features** (up to 4 hops; 7, 30 and 90 day windows, 20 stored incoming edges per account): only two-account loops were found on the training split, with zero laundering cases.
+- **Pass-through features** (`passthrough_ratio`, `hours_since_inflow`): validation PR-AUC rose from 0.874 to 0.881 (mean of 3 seeds), but test PR-AUC was unchanged (0.8875 vs 0.8879). Not adopted.
 
 ## How the agent stays honest
 
@@ -106,14 +112,14 @@ The velocity rule was redesigned three times and stayed below 1x lift. Likely ca
 - A pre-computed summary block (count, range, total, earliest, latest) is given to the LLM so it copies aggregates instead of calculating them. This fixed real bugs seen in early testing (a "234 compared to 234" mix-up and a false monotonic-trend claim).
 - **Gate 1, citation check:** deterministic. Every `[transaction_id]` it cites must exist in the case evidence.
 - **Gate 2, faithfulness check:** RAGAS `Faithfulness` (threshold 0.85) checks that each claim is semantically supported by the evidence. It catches what Gate 1 cannot, such as a real transaction ID cited next to an invented trend.
-- On failure the specific reason is fed back into the next drafting attempt, up to 2 retries.
+- If a draft cites unknown IDs or fails the faithfulness check, the next draft is told what went wrong, with up to 1 retry.
+- The citation check confirms that cited IDs exist. It does not check that every sentence has a citation or that the cited transaction supports the claim; that is left to the faithfulness check and the analyst.
 - Every run is appended to `audit_log.jsonl`.
 
 ## Cost and latency
 
-- **Agent:** about 30 seconds per case sequentially (two LLM calls: narrative draft, then a two-phase RAGAS faithfulness check), roughly 5.5 hours for 657 cases. The runner uses a thread pool (I/O bound) and is resumable. Measured wall-clock with 8 workers: [FILL: minutes]. Approximate LLM cost for the full run: [FILL].
+- **Agent:** about 30 seconds per narrated case sequentially (narrative draft, then a two-phase RAGAS faithfulness check). The runner uses a thread pool (I/O bound) and is resumable.
 - **Features:** about 25 seconds on the 1.87M-transaction sample.
-- **GNN training:** [FILL: hardware and minutes], on CPU or GPU.
 - **UI:** static JSON (about 1.1 MB for 657 cases), so no server is needed to view results.
 
 ## What production would need
@@ -130,10 +136,10 @@ This is a prototype on synthetic data. Moving toward real use would need:
 
 ## Tests
 
-[FILL: what `tests/` covers, for example the citation check and rule engine.] Run with:
+`tests/` covers the citation check and the experimental motif features. The rule engine does not have tests yet. Run with:
 
 ```powershell
-pytest
+python -m pytest -q tests
 ```
 
 ## Run it
@@ -143,6 +149,7 @@ Python 3.13, Windows or Linux. The dataset is not in the repo: download SAML-D f
 ```powershell
 python -m venv .venv ; .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+pip install pytest
 
 python src/ingestion/load_data.py
 python src/graph/build_graph.py
@@ -190,7 +197,7 @@ PyTorch Geometric, XGBoost, pandas, LangGraph, RAGAS, React, Vite, TypeScript, T
 
 ## Roadmap
 
-- **NEW - Deterministic numeric check (Gate 3):** match every date, count and amount in a summary against the case evidence, so errors like the 30 vs 38 day mix-up are caught without relying on the LLM judge.
+- **Deterministic numeric check (Gate 3):** match every date, count and amount in a summary against the case evidence, so errors like the 30 vs 38 day mix-up are caught without relying on the LLM judge.
 - Typology retrieval over internal guidance notes (Qdrant) with a "not found" refusal.
 - FastAPI backend and persistent analyst decisions.
 - Batch the RAGAS calls to speed up re-runs.
