@@ -28,7 +28,7 @@ An end-to-end anti-money-laundering prototype: detect suspicious transactions th
 5. **The alert score is a within-batch percentile rank, not a calibrated probability.**
 6. **The agent never decides.** It drafts summaries only. Escalating, filing or closing a case is the analyst's action.
 7. Not built yet: typology retrieval (Qdrant), a FastAPI backend, and persistent analyst decisions (they are stored in the browser only).
-8. **The faithfulness gate can miss small numeric mistakes.** In case AL-0025 the agent wrote "within a 30-day timeframe" although the case window is 38 days (the "30d" is the fan-pattern rule's lookback, not the case duration). It still scored 0.89 faithfulness, above the 0.85 threshold, so it counted as verified. An LLM judge is not a substitute for exact checks on dates and amounts, which is why the analyst reviews every summary.
+8. **The faithfulness gate can miss small numeric mistakes.** In case AL-0025 the agent wrote "within a 30-day timeframe" although the case window is 38 days (the "30d" is the fan-pattern rule's lookback, not the case duration). It still scored 0.89 faithfulness, above the 0.85 threshold, so it counted as verified. An LLM judge is not a substitute for exact checks on dates and amounts, which is why the analyst reviews every summary. An offline numeric check (below) found two more verified narratives with wrong subtotals; the UI still shows all three as verified.
 9. **Stored narratives predate a wording fix.** The structuring rule reason used to describe the 7-day count and sum as sub-threshold cash transactions; they cover all transaction types. The code is fixed, but cases and narratives have not been regenerated.
 
 ## What it does
@@ -129,6 +129,21 @@ The velocity rule was redesigned three times and stayed below 1x lift. Likely ca
 - The citation check confirms that cited IDs exist. It does not check that every sentence has a citation or that the cited transaction supports the claim; that is left to the faithfulness check and the analyst.
 - Every run is appended to `audit_log.jsonl`.
 
+## Gate 3: offline numeric check
+
+`check_gate3.py` checks dates, dollar amounts, case durations and transaction totals in each stored narrative against the case evidence, with no LLM call. On the 377 stored narratives it flagged 6:
+
+| Narrative status | Flagged | Cases |
+|---|---|---|
+| Previously verified | 3 of 357 | AL-0025 (duration), AL-0115 and AL-0116 (wrong subtotals) |
+| Already failed an earlier gate | 3 of 20 | AL-0026, AL-0184, AL-0400 |
+
+The check was written after AL-0025 was found by hand, so that case is not independent evidence. It only tests whether a figure exists in the evidence, not whether it is used correctly: AL-0400 states an amount range that leaves out an $8,665.55 transaction, and the range check does not catch it (the case is flagged for its transaction count). Passing does not mean a narrative is correct. The check is not yet part of the agent graph, so stored statuses are unchanged.
+
+```powershell
+python check_gate3.py
+```
+
 ## Cost and latency
 
 - **Agent:** about 30 seconds per narrated case sequentially (narrative draft, then a two-phase RAGAS faithfulness check). The runner uses a thread pool (I/O bound) and is resumable.
@@ -149,7 +164,7 @@ This is a prototype on synthetic data. Moving toward real use would need:
 
 ## Tests
 
-`tests/` covers the citation check, the behaviour features and the experimental motif features. The rule engine does not have tests yet. Run with:
+`tests/` covers the citation check, the numeric check, the behaviour features and the experimental motif features. The rule engine does not have tests yet. Run with:
 
 ```powershell
 python -m pytest -q tests
@@ -217,7 +232,7 @@ PyTorch Geometric, XGBoost, pandas, LangGraph, RAGAS, React, Vite, TypeScript, T
 
 ## Roadmap
 
-- **Deterministic numeric check (Gate 3):** match every date, count and amount in a summary against the case evidence, so errors like the 30 vs 38 day mix-up are caught without relying on the LLM judge.
+- **Wire Gate 3 into the agent graph,** so a failed numeric check triggers a retry and is shown in the UI; extend it to amount ranges.
 - Typology retrieval over internal guidance notes (Qdrant) with a "not found" refusal.
 - FastAPI backend and persistent analyst decisions.
 - Batch the RAGAS calls to speed up re-runs.
